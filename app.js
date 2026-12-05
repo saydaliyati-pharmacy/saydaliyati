@@ -159,6 +159,7 @@
         pharmacist: ""
       },
       branches: [{ id: "br-main", name: "الفرع الرئيسي", address: "شارع الجمهورية، بنها", phone: "0100 000 0000", active: true, updatedAt: Date.now() }],
+      orders: [],
       activeBranch: "br-main",
       items: [],
       batches: [],
@@ -267,6 +268,8 @@
     }
     if (!s.activeBranch || !s.branches.some(function (b) { return b.id === s.activeBranch; })) s.activeBranch = s.branches[0].id;
     if (!s.tombstones) s.tombstones = [];
+    if (!s.orders) s.orders = [];
+    s.orders.forEach(function (o) { if (!o.updatedAt) o.updatedAt = o.ts || Date.now(); });
     if (!s.deviceId) s.deviceId = uid("dev");
     if (s.deviceName == null) s.deviceName = "";
     if (!s.lastSyncAt) s.lastSyncAt = 0;
@@ -477,7 +480,8 @@
     if (currentView === "admin" && !pm.users) currentView = "pos";
     if (currentView === "accounts" && !pm.accounts) currentView = "pos";
     var v = document.getElementById("view");
-    if (currentView === "accounts") v.innerHTML = viewAccounts();
+    if (currentView === "store") v.innerHTML = viewStore();
+    else if (currentView === "accounts") v.innerHTML = viewAccounts();
     else if (currentView === "admin") v.innerHTML = viewAdmin();
     else if (currentView === "pos") v.innerHTML = viewPOS();
     else if (currentView === "inventory") v.innerHTML = viewInventory();
@@ -495,7 +499,7 @@
     pill.setAttribute("data-online", on ? "true" : "false");
     document.getElementById("netText").textContent = on ? "متصل" : "بدون إنترنت";
     var pm = perm();
-    var tabPerm = { pos: true, inventory: pm.inventory, catalogue: pm.catalogue, reports: pm.reports, accounts: pm.accounts, admin: pm.users, backup: true };
+    var tabPerm = { pos: true, inventory: pm.inventory, catalogue: pm.catalogue, reports: pm.reports, accounts: pm.accounts, store: true, admin: pm.users, backup: true };
     var visible = 0;
     Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (t) {
       var vw = t.getAttribute("data-view");
@@ -970,6 +974,11 @@
     var payLabel = { cash: "كاش", card: "كارت", wallet: "محفظة " + (ckPay.wallet || ""), credit: "آجل", insurance: "تأمين" }[method] || method;
     audit("بيع", "فاتورة #" + sale.invoice + " بمبلغ " + money(sale.total) + " · " + payLabel + (sale.discount ? " · خصم " + money(sale.discount) : ""));
     cart = [];
+    if (pendingOrderId) {
+      var po = state.orders.filter(function (x) { return x.id === pendingOrderId; })[0];
+      if (po) { po.status = "done"; po.updatedAt = Date.now(); po.saleId = sale.id; po.invoice = sale.invoice; }
+      pendingOrderId = null;
+    }
     save(true);
     closeModal();
     showReceipt(sale);
@@ -1435,7 +1444,7 @@
   }
 
   /* ------------------------------ sync between devices ------------------------------ */
-  var SYNC_COLS = ["branches", "items", "batches", "sales", "customers", "insurers", "claims", "payments", "users"];
+  var SYNC_COLS = ["branches", "items", "batches", "sales", "customers", "insurers", "claims", "payments", "users", "orders"];
 
   function syncPayload() {
     var p = {
@@ -1709,6 +1718,171 @@
     r.readAsText(file);
   }
 
+  /* ------------------------------ customer store + orders ------------------------------ */
+  var ORDER_PREFIX = "ORDER1:";
+  function orderToCode(o) { try { return ORDER_PREFIX + btoa(unescape(encodeURIComponent(JSON.stringify(o)))); } catch (e) { return ""; } }
+  function codeToOrder(txt) {
+    var t = String(txt || "").trim();
+    if (t.indexOf(ORDER_PREFIX) !== 0) throw new Error("bad");
+    return JSON.parse(decodeURIComponent(escape(atob(t.slice(ORDER_PREFIX.length).replace(/\s+/g, "")))));
+  }
+
+  function storeCatalog() {
+    var t = todayISO();
+    return state.items.map(function (it) {
+      var units = 0;
+      state.batches.forEach(function (b) {
+        if (b.itemId !== it.id || b.qty <= 0) return;
+        if (b.branchId !== state.activeBranch) return;
+        if (b.expiry < t) return;
+        units += b.qty;
+      });
+      return {
+        id: it.id, n: it.nameAr, e: it.nameEn || "", c: it.company || "", f: it.form || "",
+        p: it.price, rx: !!it.rx, u: Math.floor(units / Math.max(1, it.unitsPerBox))
+      };
+    }).filter(function (x) { return x.u > 0; });
+  }
+
+  function buildStorePage() {
+    var br = curBranch() || {};
+    var data = {
+      app: "saydaliyati-store", pharmacy: state.settings.name || "صيدليتي",
+      branch: br.name || "", address: br.address || state.settings.address || "",
+      phone: (br.phone || state.settings.phone || "").replace(/[^\d+]/g, ""),
+      items: storeCatalog()
+    };
+    var json = JSON.stringify(data).replace(/</g, "\\u003c");
+    var tpl = "<!DOCTYPE html>\n<html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"/>" +
+      "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>" +
+      "<title>__NAME__ — طلب دواء</title><style>" +
+      "*{box-sizing:border-box}html{overflow-x:hidden}body{font-family:system-ui,'Segoe UI',Tahoma,sans-serif;background:#f3f7f6;color:#12302b;margin:0;padding-bottom:96px}" +
+      "header{background:#0d6e63;color:#fff;padding:16px 16px 12px}header h1{margin:0;font-size:18px}" +
+      "header p{margin:4px 0 0;font-size:12px;opacity:.85}" +
+      ".wrap{padding:12px;max-width:760px;margin:0 auto}" +
+      ".search{width:100%;padding:12px 14px;border-radius:12px;border:1px solid #cfe0dc;font-size:15px;background:#fff}" +
+      ".it{background:#fff;border:1px solid #e3eeeb;border-radius:14px;padding:12px;margin-top:10px;display:flex;gap:10px;align-items:center}" +
+      ".it .m{flex:1;min-width:0}.it b{display:block;font-size:14px}.it small{color:#6b7d79;font-size:11.5px}" +
+      ".it .pr{font-weight:700;color:#0d6e63;font-size:14px;white-space:nowrap}" +
+      ".it button{border:0;background:#0d6e63;color:#fff;border-radius:10px;width:34px;height:34px;font-size:19px;line-height:1}" +
+      ".rx{background:#fdeee2;color:#a4551b;border-radius:6px;font-size:10px;padding:1px 5px;margin-inline-start:6px}" +
+      ".bar{position:fixed;inset-inline:0;bottom:0;background:#fff;border-top:1px solid #e3eeeb;padding:10px 12px;display:flex;gap:10px;align-items:center}" +
+      ".bar .t{flex:1;font-size:13px}.bar .t b{display:block;font-size:16px}" +
+      ".bar button{background:#0d6e63;color:#fff;border:0;border-radius:12px;padding:12px 18px;font-size:15px;font-weight:600}" +
+      ".sheet{position:fixed;inset:0;background:rgba(6,32,28,.45);display:none;align-items:flex-end;z-index:9}" +
+      ".sheet.on{display:flex}.sheet .in{background:#fff;width:100%;border-radius:18px 18px 0 0;padding:16px;max-height:86vh;overflow:auto}" +
+      ".field{margin-bottom:10px}.field label{display:block;font-size:12px;color:#6b7d79;margin-bottom:4px}" +
+      ".field input,.field textarea{width:100%;padding:11px 12px;border:1px solid #cfe0dc;border-radius:10px;font-size:14px;box-sizing:border-box}" +
+      ".btn{background:#0d6e63;color:#fff;border:0;border-radius:12px;padding:12px;width:100%;font-size:15px;font-weight:600;margin-top:6px}" +
+      ".btn.g{background:#eef5f3;color:#0d6e63}" +
+      ".hint{font-size:11.5px;color:#6b7d79;line-height:1.6}" +
+      ".code{width:100%;height:90px;font-size:11px;direction:ltr;font-family:monospace}" +
+      "</style></head><body>" +
+      "<header><h1 id=\"ph\"></h1><p id=\"sub\"></p></header>" +
+      "<div class=\"wrap\"><input class=\"search\" id=\"q\" placeholder=\"ابحث باسم الدواء أو الشركة\" />" +
+      "<div id=\"list\"></div><p class=\"hint\" style=\"margin-top:14px\">الأسعار للاسترشاد. الأدوية اللي عليها «روشتة» بتتصرف بعد مراجعة الصيدلي. الطلب ده طلب حجز — الصيدلية بتأكدلك التوفر والسعر قبل الاستلام.</p></div>" +
+      "<div class=\"bar\"><div class=\"t\">سلة الطلب<b id=\"tot\">0.00 ج.م</b></div><button id=\"send\">إرسال الطلب</button></div>" +
+      "<div class=\"sheet\" id=\"sheet\"><div class=\"in\" id=\"sheetIn\"></div></div>" +
+      "<scr"+"ipt>var DATA=__DATA__;var cart={};" +
+      "function money(n){return Number(n||0).toFixed(2);}" +
+      "function esc(s){return String(s==null?'':s).replace(/[&<>\"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c];});}" +
+      "document.getElementById('ph').textContent=DATA.pharmacy;" +
+      "document.getElementById('sub').textContent=[DATA.branch,DATA.address,DATA.phone?'ت: '+DATA.phone:''].filter(Boolean).join(' · ');" +
+      "function render(q){q=(q||'').trim();var out=[];DATA.items.forEach(function(it){" +
+      "if(q&&it.n.indexOf(q)<0&&it.e.toLowerCase().indexOf(q.toLowerCase())<0&&it.c.indexOf(q)<0)return;" +
+      "out.push('<div class=\"it\"><div class=\"m\"><b>'+esc(it.n)+(it.rx?'<span class=\"rx\">روشتة</span>':'')+'</b><small>'+esc(it.e)+' · '+esc(it.c)+' · متاح '+it.u+' علبة</small></div><div class=\"pr\">'+money(it.p)+'</div><button data-add=\"'+it.id+'\">+</button></div>');});" +
+      "document.getElementById('list').innerHTML=out.slice(0,120).join('')||'<p class=\"hint\">مفيش نتيجة.</p>';}" +
+      "function total(){var t=0;Object.keys(cart).forEach(function(id){var it=DATA.items.filter(function(x){return x.id===id;})[0];if(it)t+=it.p*cart[id];});return t;}" +
+      "function upd(){document.getElementById('tot').textContent=money(total())+' ج.م';}" +
+      "document.addEventListener('click',function(e){var a=e.target.closest('[data-add]');if(a){var id=a.getAttribute('data-add');cart[id]=(cart[id]||0)+1;upd();return;}" +
+      "if(e.target.id==='send'){if(!total()){alert('السلة فاضية');return;}openSheet();return;}" +
+      "if(e.target.id==='closeSheet'){document.getElementById('sheet').classList.remove('on');return;}" +
+      "if(e.target.id==='mk'){var nm=document.getElementById('cn').value.trim(),ph=document.getElementById('cp').value.trim(),nt=document.getElementById('cn2').value.trim();" +
+      "if(!nm||!ph){alert('اكتب اسمك ورقم تليفونك');return;}" +
+      "var lines=Object.keys(cart).map(function(id){var it=DATA.items.filter(function(x){return x.id===id;})[0];return {itemId:id,nameAr:it.n,qty:cart[id],price:it.p,rx:it.rx};});" +
+      "var o={app:'saydaliyati-order',id:'ord-'+Date.now().toString(36),ts:Date.now(),customer:nm,phone:ph,note:nt,branch:DATA.branch,lines:lines,total:Math.round(total()*100)/100};" +
+      "var code='ORDER1:'+btoa(unescape(encodeURIComponent(JSON.stringify(o))));" +
+      "var wa=DATA.phone?'https://wa.me/'+DATA.phone.replace(/[^0-9]/g,'')+'?text='+encodeURIComponent(code):'';" +
+      "document.getElementById('sheetIn').innerHTML='<h3 style=\"margin:0 0 8px\">طلبك جاهز</h3><p class=\"hint\">ابعت الكود ده للصيدلية على واتساب (أو أي رسالة)، والصيدلية هتحمّله عندها وتجهّز طلبك.</p><textarea class=\"code\" id=\"oc\" readonly>'+esc(code)+'</textarea>'+(wa?'<a class=\"btn\" style=\"display:block;text-align:center;text-decoration:none;margin-top:8px\" href=\"'+wa+'\" target=\"_blank\" rel=\"noopener\">إرسال على واتساب</a>':'')+'<button class=\"btn g\" id=\"cp2\">نسخ الكود</button><button class=\"btn g\" id=\"closeSheet\">إغلاق</button>';" +
+      "var oc=document.getElementById('oc');oc.focus();oc.select();var c2=document.getElementById('cp2');if(c2)c2.onclick=function(){oc.select();try{document.execCommand('copy');}catch(x){}};return;}" +
+      "});" +
+      "function openSheet(){document.getElementById('sheetIn').innerHTML='<h3 style=\"margin:0 0 10px\">بيانات الطلب</h3><div class=\"field\"><label>الاسم</label><input id=\"cn\" /></div><div class=\"field\"><label>التليفون</label><input id=\"cp\" inputmode=\"tel\" /></div><div class=\"field\"><label>ملاحظات (اختياري)</label><textarea id=\"cn2\" rows=\"2\"></textarea></div><button class=\"btn\" id=\"mk\">تجهيز الطلب</button><button class=\"btn g\" id=\"closeSheet\">إلغاء</button>';document.getElementById('sheet').classList.add('on');}" +
+      "document.getElementById('q').addEventListener('input',function(e){render(e.target.value);});render('');upd();" +
+      "<\/script></body></html>";
+    return tpl.replace("__DATA__", json).replace(/__NAME__/g, (state.settings.name || "صيدليتي").replace(/[<>&"]/g, ""));
+  }
+
+  function exportStore() {
+    var html = buildStorePage();
+    download("متجر-" + (state.settings.name || "صيدليتي").replace(/\s+/g, "-") + ".html", html);
+    audit("متجر", "تحميل نسخة صفحة الطلب للعملاء");
+    toast("تم تحميل صفحة المتجر", "ok");
+  }
+
+  function importOrderCode(txt) {
+    var o = codeToOrder(txt);
+    if (!o || o.app !== "saydaliyati-order" || !o.lines || !o.lines.length) { toast("الكود مش طلب صحيح", "err"); return; }
+    if (state.orders.some(function (x) { return x.id === o.id; })) { toast("الطلب ده متسجل قبل كده", "err"); return; }
+    o.status = "new"; o.updatedAt = Date.now(); o.branchId = state.activeBranch;
+    state.orders.push(o);
+    audit("طلب متجر", "طلب من " + o.customer + " · " + o.lines.length + " صنف · " + money(o.total));
+    save(true); closeModal(); render();
+    toast("تم تسجيل الطلب من " + o.customer, "ok");
+  }
+
+  var pendingOrderId = null;
+  function orderToCart(id) {
+    var o = state.orders.filter(function (x) { return x.id === id; })[0]; if (!o) return;
+    var c = [];
+    o.lines.forEach(function (l) { if (itemById(l.itemId)) c.push({ itemId: l.itemId, unit: "box", qty: l.qty }); });
+    if (!c.length) { toast("أصناف الطلب مش موجودة في الكتالوج", "err"); return; }
+    cart = c;
+    pendingOrderId = o.id;
+    o.status = "preparing"; o.updatedAt = Date.now();
+    save(true); closeModal();
+    currentView = "pos"; render();
+    openCheckout();
+    toast("الطلب اتحمّل في السلة", "ok");
+  }
+
+  function setOrderStatus(id, st) {
+    var o = state.orders.filter(function (x) { return x.id === id; })[0]; if (!o) return;
+    o.status = st; o.updatedAt = Date.now();
+    audit("طلب متجر", "تغيير حالة طلب " + o.customer + " إلى " + ({ new: "جديد", preparing: "قيد التجهيز", done: "تم التسليم", canceled: "ملغي" }[st] || st));
+    save(true); render();
+    toast("تم تحديث الطلب", "ok");
+  }
+
+  function viewStore() {
+    var pm = perm();
+    var stLabel = { new: "جديد", preparing: "قيد التجهيز", done: "تم التسليم", canceled: "ملغي" };
+    var stCls = { new: "pending", preparing: "pending", done: "paid", canceled: "void" };
+    var list = state.orders.slice().sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); }).slice(0, 40);
+    var rows = list.map(function (o) {
+      var items = (o.lines || []).map(function (l) { return esc(l.nameAr) + " ×" + l.qty; }).join(" · ");
+      return '<div class="row" style="flex-wrap:wrap"><div class="grow" style="min-width:140px"><b>' + esc(o.customer) + "</b>" +
+        '<div class="muted"><span class="ltr">' + esc(o.phone || "") + "</span> · " + fmtDateTime(o.ts) + "</div>" +
+        '<div class="muted" style="font-size:11.5px">' + items + "</div></div>" +
+        '<div style="text-align:left"><div class="bal">' + money(o.total) + " ج.م</div>" +
+        '<span class="claim-chip ' + (stCls[o.status] || "pending") + '">' + (stLabel[o.status] || o.status) + "</span></div>" +
+        '<div style="display:flex;gap:6px;width:100%;margin-top:8px;flex-wrap:wrap">' +
+        (o.status !== "done" && o.status !== "canceled" ? '<button class="mini" data-order-cart="' + o.id + '">بدء البيع</button>' : "") +
+        (o.status === "preparing" ? '<button class="mini" data-order-done="' + o.id + '">تم التسليم</button>' : "") +
+        (o.status !== "done" && o.status !== "canceled" ? '<button class="mini" data-order-cancel="' + o.id + '">إلغاء</button>' : "") +
+        "</div></div>";
+    }).join("") || '<div class="empty">مفيش طلبات لسه. اضغط «لصق طلب» لما يوصلك كود من عميل.</div>';
+    var open = state.orders.filter(function (o) { return o.status === "new" || o.status === "preparing"; }).length;
+    return '<div class="section-title"><h2>المتجر وطلبات العملاء</h2><span class="sub">' + open + " طلب مفتوح</span></div>" +
+      '<div class="card"><div class="card-head"><strong>الطلبات</strong><span class="sub" style="font-size:11px;color:#6b7d79">الطلب بيدخل بالكود اللي العميل بعته</span></div>' +
+      '<div class="card-body">' + rows + "</div></div>" +
+      '<div class="card"><div class="card-head"><strong>استلام طلب</strong></div><div class="card-body" style="padding:14px">' +
+      '<p class="hint" style="margin:0 0 10px">العميل بيفتح صفحة المتجر، يختار ويبعت الكود على واتساب. الصق الكود هنا والطلب بيتسجل، وبعدها «بدء البيع» بيحمّله في الكاشير.</p>' +
+      '<div class="btn-row"><button class="btn primary" data-order-paste="1">لصق طلب</button>' +
+      (pm.users ? '<button class="btn" data-store-export="1">تحميل صفحة المتجر</button>' : "") + "</div>" +
+      "</div></div>" +
+      '<div class="notice"><strong>قانونياً:</strong> بيع الأدوية أونلاين في مصر محتاج ترخيص من هيئة الدواء. الصفحة دي بتعمل <b>طلب حجز</b> بس — العميل بيطلب، والصيدلي هو اللي بيصرف ويستلم الفلوس في الصيدلية. متحوّلهاش لدفع أونلاين قبل استشارة قانونية.</div>';
+  }
+
   /* ------------------------------ backup ------------------------------ */
   function viewBackup() {
     var jsonSize = 0;
@@ -1930,6 +2104,28 @@
     if (t) { openBranchEdit(t.getAttribute("data-edit-branch")); return; }
     t = e.target.closest("[data-save-branch]");
     if (t) { saveBranch(t.getAttribute("data-save-branch")); return; }
+    t = e.target.closest("[data-order-paste]");
+    if (t) {
+      openModal("لصق طلب عميل", '<p class="hint" style="margin:0 0 8px">الصق الكود اللي العميل بعته (بيبدأ بـ ORDER1:).</p>' +
+        '<div class="field"><textarea id="orderCode" rows="6" placeholder="ORDER1:..."></textarea></div>',
+        '<button class="btn primary" data-apply-order="1">تسجيل الطلب</button><button class="btn ghost" data-close="1">إغلاق</button>');
+      return;
+    }
+    t = e.target.closest("[data-apply-order]");
+    if (t) {
+      var ocEl = document.getElementById("orderCode");
+      try { importOrderCode(ocEl ? ocEl.value : ""); }
+      catch (err) { toast("الكود مش طلب صحيح — اتأكد إنه اتنسخ كامل", "err"); }
+      return;
+    }
+    t = e.target.closest("[data-store-export]");
+    if (t) { exportStore(); return; }
+    t = e.target.closest("[data-order-cart]");
+    if (t) { orderToCart(t.getAttribute("data-order-cart")); return; }
+    t = e.target.closest("[data-order-done]");
+    if (t) { setOrderStatus(t.getAttribute("data-order-done"), "done"); return; }
+    t = e.target.closest("[data-order-cancel]");
+    if (t) { setOrderStatus(t.getAttribute("data-order-cancel"), "canceled"); return; }
     t = e.target.closest("[data-rbranch]");
     if (t) { reportBranch = t.getAttribute("data-rbranch"); render(); return; }
     t = e.target.closest("[data-save-device]");
@@ -2050,5 +2246,5 @@
   })();
 
   // exposed for testing only
-  window.__app = { get state() { return state; }, set state(v) { state = v; }, render: render, seed: seedData, syncPayload: syncPayload, syncToCode: syncToCode, syncFromCode: syncFromCode, planMerge: planMerge, reviewMerge: reviewMerge, migrate: migrate };
+  window.__app = { get state() { return state; }, set state(v) { state = v; }, render: render, seed: seedData, buildStorePage: buildStorePage, syncPayload: syncPayload, syncToCode: syncToCode, syncFromCode: syncFromCode, planMerge: planMerge, reviewMerge: reviewMerge, migrate: migrate };
 })();
