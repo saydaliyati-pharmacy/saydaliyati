@@ -558,14 +558,7 @@
     state.items.forEach(function (i) { if (!seen[i.category]) { seen[i.category] = 1; out.push(i.category); } });
     return out;
   }
-  function viewPOS() {
-    var cats = categories();
-    var all = filteredItems(posQuery, posCat);
-    var list = all.slice(0, 60);
-    var chips = '<button class="chip' + (posCat === "" ? " on" : "") + '" data-cat="">الكل</button>' +
-      cats.map(function (c) {
-        return '<button class="chip' + (posCat === c ? " on" : "") + '" data-cat="' + esc(c) + '">' + esc(c) + "</button>";
-      }).join("");
+  function posRows(list) {
     var rows = list.map(function (it) {
       var av = availableUnits(it.id);
       var out = av === 0;
@@ -582,6 +575,38 @@
         "</div></div>";
     }).join("");
     if (!list.length) rows = '<div class="empty">مفيش صنف بالاسم ده. جرّب اسم تاني أو المادة الفعالة.</div>';
+    return rows;
+  }
+
+  function updateList(which) {
+    if (which === "pos") {
+      var all = filteredItems(posQuery, posCat), el = document.getElementById("posList");
+      if (!el) return;
+      el.innerHTML = posRows(all.slice(0, 60));
+      var c = document.getElementById("posCount");
+      if (c) c.textContent = all.length + " صنف" + (all.length > 60 ? " · بيظهر أول 60" : "");
+    } else if (which === "inv") {
+      var items = invFiltered(), el2 = document.getElementById("invList");
+      if (!el2) return;
+      el2.innerHTML = invRows(items.slice(0, 80));
+      var c2 = document.getElementById("invCount");
+      if (c2) c2.textContent = items.length + " صنف";
+    } else if (which === "cat") {
+      var its = catFiltered(), el3 = document.getElementById("catList");
+      if (!el3) return;
+      el3.innerHTML = catRows(its.slice(0, 100));
+    }
+  }
+
+  function viewPOS() {
+    var cats = categories();
+    var all = filteredItems(posQuery, posCat);
+    var list = all.slice(0, 60);
+    var chips = '<button class="chip' + (posCat === "" ? " on" : "") + '" data-cat="">الكل</button>' +
+      cats.map(function (c) {
+        return '<button class="chip' + (posCat === c ? " on" : "") + '" data-cat="' + esc(c) + '">' + esc(c) + "</button>";
+      }).join("");
+    var rows = posRows(list);
     return '<div class="pos">' +
       '<div class="pos-main">' +
       '<div class="searchbar">' +
@@ -590,8 +615,8 @@
       scanButtonHtml() +
       "</div>" +
       '<div class="chips">' + chips + "</div>" +
-      '<div class="section-title"><h2>الأصناف</h2><span class="sub">' + all.length + " صنف" + (all.length > 60 ? " · بيظهر أول 60" : "") + "</span></div>" +
-      '<div class="list">' + rows + "</div>" +
+      '<div class="section-title"><h2>الأصناف</h2><span class="sub" id="posCount">' + all.length + " صنف" + (all.length > 60 ? " · بيظهر أول 60" : "") + "</span></div>" +
+      '<div class="list" id="posList">' + rows + "</div>" +
       "</div>" +
       '<aside class="cart" id="cartPanel">' +
       '<div class="cart-head"><strong>السلة</strong><button class="icon-btn cart-close" data-cart-close="1">✕</button></div>' +
@@ -656,6 +681,7 @@
 
   /* ------------------------------ barcode scanner ------------------------------ */
   var scanStream = null, scanToken = 0;
+  var scanDiag = { startedAt: 0, gum: "لم يُحاول بعد", gumErr: "", track: null, frames: 0, attempts: 0, lastCode: "", lastAt: 0, note: "", zxErr: "", detErr: "", lastGrab: "", stalls: 0 };
 
   function scanButtonHtml() {
     return '<button class="scan-btn" data-scan="1" aria-label="مسح باركود">' +
@@ -668,7 +694,10 @@
       '<div class="scan-status" id="scanStatus">بفتح الكاميرا…</div>' +
       '<div class="field" style="margin-top:6px"><label>أو اكتب/امسح الباركود بقارئ USB</label>' +
       '<input id="scanManual" inputmode="numeric" autocomplete="off" placeholder="2000000000015" /></div>' +
-      '<p class="hint">لو الكاميرا مش متاحة، اكتب رقم الباركود أو استخدم قارئ USB — البرنامج بيقرا القارئ لوحده في أي شاشة.</p>',
+      '<p class="hint">لو الكاميرا مش متاحة، اكتب رقم الباركود أو استخدم قارئ USB — البرنامج بيقرا القارئ لوحده في أي شاشة.</p>' +
+      '<input type="file" id="scanPhoto" accept="image/*" capture="environment" hidden />' +
+      '<div class="btn-row" style="margin-top:6px"><button class="btn ghost" data-scan-photo="1">صورة من الكاميرا</button>' +
+      '<button class="btn ghost" data-scan-diag="1">تشخيص</button></div>',
       '<button class="btn primary" data-scan-add="1">إضافة للسلة</button><button class="btn ghost" data-close="1">إغلاق</button>');
     var man = document.getElementById("scanManual");
     if (man) man.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); handleBarcode(man.value.trim()); } });
@@ -692,6 +721,7 @@
       st.textContent = "المتصفح ده مش بيدعم الكاميرا. اكتب الباركود تحت أو استخدم قارئ USB.";
       return;
     }
+    scanDiag.startedAt = Date.now(); scanDiag.frames = 0; scanDiag.attempts = 0; scanDiag.lastCode = ""; scanDiag.track = null;
     try {
       scanStream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false
@@ -705,7 +735,18 @@
         if (caps.focusMode && caps.focusMode.indexOf("continuous") > -1) adv.focusMode = "continuous";
         if (Object.keys(adv).length) await trk.applyConstraints({ advanced: [adv] });
       } catch (fe) { /* التركيز التلقائي مش مدعوم على الجهاز ده */ }
+      scanDiag.gum = "نجح";
+      try {
+        var tk = scanStream.getVideoTracks()[0];
+        scanDiag.track = {
+          label: tk.label || "", readyState: tk.readyState || "",
+          settings: tk.getSettings ? tk.getSettings() : {},
+          caps: tk.getCapabilities ? tk.getCapabilities() : {}
+        };
+      } catch (te) {}
     } catch (e) {
+      scanDiag.gum = "فشل";
+      scanDiag.gumErr = ((e && e.name) || "خطأ") + " — " + ((e && e.message) || "");
       var nm = (e && e.name) || "خطأ";
       hideVideo();
       if (nm === "NotAllowedError" || nm === "SecurityError") {
@@ -778,7 +819,11 @@
         var bmp = new ZXing.BinaryBitmap(new binarizerCls(src));
         var res = reader.decode(bmp, hints);
         return res && res.getText ? res.getText() : null;
-      } catch (e) { return null; }
+      } catch (e) {
+        var msg = (e && (e.message || e.name)) || String(e);
+        if (!/not ?found|No MultiFormat|FormatException|NotFoundException/i.test(msg)) scanDiag.zxErr = msg.slice(0, 160);
+        return null;
+      }
     }
     function zxingDecode(v) {
       var w = v.videoWidth, h = v.videoHeight;
@@ -812,10 +857,13 @@
       if (!v || !v.videoWidth) { setTimeout(tick, 250); return; }
       if (busy) return;
       busy = true;
+      scanDiag.frames++;
       var done = function (found) {
         busy = false;
+        try { clearTimeout(watchdog); } catch (e0) {}
         if (token !== scanToken) return;
         if (found) {
+          scanDiag.lastCode = found; scanDiag.lastAt = Date.now();
           var now = Date.now();
           // نفس الكود في أقل من 3 ثواني = تجاهل (من غير ما نوقف المسح)
           if (found === lastCode && now - lastCodeAt < 3000) { setTimeout(tick, 250); return; }
@@ -831,12 +879,15 @@
         }
         setTimeout(tick, 200);
       };
-      var viaZx = function () { var f = null; try { if (reader) f = zxingDecode(v); } catch (e) { f = null; } return f; };
+      scanDiag.lastGrab = v.videoWidth + "x" + v.videoHeight;
+      // لو الجولة علّقت (قارئ المتصفح ساعات مبيرجعش رد) نفكّها ونكمّل
+      var watchdog = setTimeout(function () { if (busy) { busy = false; scanDiag.stalls++; setTimeout(tick, 150); } }, 2500);
+      var viaZx = function () { var f = null; try { if (reader) f = zxingDecode(v); } catch (e) { scanDiag.zxErr = "zxing: " + ((e && e.message) || e); f = null; } scanDiag.attempts++; return f; };
       if (nativeDet) {
         // القارئ الأصلي للمتصفح (أسرع وأدق على أندرويد) الأول، وبعده ZXing كاحتياطي
         nativeDet.detect(v).then(function (codes) {
           done(codes && codes.length ? codes[0].rawValue : viaZx());
-        }, function () { done(viaZx()); });
+        }, function (err) { scanDiag.detErr = ((err && (err.message || err.name)) || String(err)).slice(0, 160); done(viaZx()); });
       } else done(viaZx());
     };
     tick();
@@ -919,6 +970,151 @@
 
   /* ------------------------------ checkout ------------------------------ */
   var ckPay = { method: "cash", customerId: "", insurerId: "", wallet: "فودافون كاش", ref: "" };
+
+  /* ------------------------------ scanner diagnostics + still photo ------------------------------ */
+  function zxingReaderFor() {
+    if (!window.ZXing) return null;
+    try {
+      var BF = ZXing.BarcodeFormat, hints = new Map();
+      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [BF.EAN_13, BF.EAN_8, BF.UPC_A, BF.UPC_E, BF.CODE_128, BF.CODE_39, BF.CODE_93, BF.ITF, BF.CODABAR, BF.RSS_14, BF.DATA_MATRIX, BF.QR_CODE, BF.PDF_417, BF.AZTEC]);
+      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      var r = new ZXing.MultiFormatReader(); r.setHints(hints);
+      return { reader: r, hints: hints };
+    } catch (e) { return null; }
+  }
+  function decodeAnyCanvas(cv) {
+    var z = zxingReaderFor(), w = cv.width, h = cv.height;
+    if (!z || !w || !h) return null;
+    var ctx = cv.getContext("2d", { willReadFrequently: true });
+    function lumOf(c, cw, ch) {
+      var d = c.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, cw, ch).data;
+      var l = new Uint8ClampedArray(cw * ch);
+      for (var i = 0, j = 0; i < l.length; i++, j += 4) l[i] = (d[j] * 299 + d[j + 1] * 587 + d[j + 2] * 114) / 1000 | 0;
+      return l;
+    }
+    function tryOne(l, lw, lh, cls, inv) {
+      try {
+        var src = new ZXing.RGBLuminanceSource(l, lw, lh);
+        if (inv) src = new ZXing.InvertedLuminanceSource(src);
+        var res = z.reader.decode(new ZXing.BinaryBitmap(new cls(src)), z.hints);
+        return res && res.getText ? res.getText() : null;
+      } catch (e) { return null; }
+    }
+    var l1 = lumOf(cv, w, h);
+    var r = tryOne(l1, w, h, ZXing.HybridBinarizer, false) || tryOne(l1, w, h, ZXing.GlobalHistogramBinarizer, false) || tryOne(l1, w, h, ZXing.HybridBinarizer, true);
+    if (r) return r;
+    var work = document.createElement("canvas");
+    var cw = Math.floor(w * 0.7), ch = Math.floor(h * 0.7), sc = Math.min(3, Math.max(1, 1400 / cw));
+    work.width = Math.floor(cw * sc); work.height = Math.floor(ch * sc);
+    var wc = work.getContext("2d", { willReadFrequently: true });
+    wc.imageSmoothingEnabled = true;
+    wc.drawImage(cv, Math.floor((w - cw) / 2), Math.floor((h - ch) / 2), cw, ch, 0, 0, work.width, work.height);
+    var l2 = lumOf(work, work.width, work.height);
+    return tryOne(l2, work.width, work.height, ZXing.HybridBinarizer, false) || tryOne(l2, work.width, work.height, ZXing.GlobalHistogramBinarizer, false);
+  }
+
+  function decodeStill(file) {
+    var st = document.getElementById("scanStatus");
+    if (st) st.textContent = "بقرا الصورة…";
+    var url = URL.createObjectURL(file);
+    var img = new Image();
+    img.onload = async function () {
+      var code = null;
+      try {
+        if ("BarcodeDetector" in window) {
+          try {
+            var det = new window.BarcodeDetector();
+            var codes = await det.detect(img);
+            if (codes && codes.length) code = codes[0].rawValue;
+          } catch (e) {}
+        }
+        if (!code) {
+          var cv = document.createElement("canvas");
+          var sc = img.naturalWidth < 1000 ? Math.min(3, 1200 / img.naturalWidth) : 1;
+          cv.width = Math.round(img.naturalWidth * sc); cv.height = Math.round(img.naturalHeight * sc);
+          cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
+          code = decodeAnyCanvas(cv);
+        }
+      } catch (e) { code = null; }
+      URL.revokeObjectURL(url);
+      if (code) {
+        var st2 = document.getElementById("scanStatus");
+        if (st2) st2.textContent = "اتقرا من الصورة: " + code;
+        handleBarcode(code, true);
+        return;
+      }
+      var st3 = document.getElementById("scanStatus");
+      if (st3) st3.innerHTML = "<b>مفيش باركود واضح في الصورة.</b><br>صوّر الباركود قريب وواضح، وخلي الإضاءة كويسة والباركود كله داخل الصورة.";
+      toast("مفيش باركود في الصورة", "err");
+    };
+    img.onerror = function () { URL.revokeObjectURL(url); toast("الصورة مش مقروءة", "err"); };
+    img.src = url;
+  }
+
+  async function scanDiagText() {
+    var L = [];
+    function add(k, v) { L.push(k + ": " + (v === undefined || v === null || v === "" ? "—" : v)); }
+    add("الوقت", fmtDateTime(Date.now()));
+    add("الرابط", location.href);
+    add("آمن (isSecureContext)", String(window.isSecureContext));
+    add("البروتوكول", location.protocol);
+    add("المتصفح", navigator.userAgent);
+    add("getUserMedia موجود", String(!!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)));
+    add("نتيجة getUserMedia", scanDiag.gum);
+    if (scanDiag.gumErr) add("خطأ الكاميرا", scanDiag.gumErr);
+    var v = document.getElementById("scanVideo");
+    if (v) { add("الفيديو", "readyState=" + v.readyState + " · " + v.videoWidth + "x" + v.videoHeight + " · paused=" + v.paused); }
+    if (scanDiag.track) {
+      var st = scanDiag.track.settings || {};
+      add("المسار", (scanDiag.track.label || "بدون اسم") + " · readyState=" + scanDiag.track.readyState);
+      add("إعدادات المسار", "w=" + st.width + " h=" + st.height + " fps=" + st.frameRate + " facing=" + st.facingMode);
+      var cp = scanDiag.track.caps || {};
+      add("إمكانيات", "focusMode=" + (cp.focusMode || "-") + " zoom=" + (cp.zoom ? "متاح" : "-") + " torch=" + (cp.torch ? "متاح" : "-"));
+    }
+    add("فريمات اتعالجت", scanDiag.frames);
+    add("محاولات فك", scanDiag.attempts);
+    add("آخر كود اتقرا", scanDiag.lastCode ? scanDiag.lastCode + " (" + fmtDateTime(scanDiag.lastAt) + ")" : "مفيش");
+    add("مقاس الفريم المستخدم", scanDiag.lastGrab || "لسه");
+    add("جولات اتعلقت", scanDiag.stalls);
+    if (scanDiag.zxErr) add("خطأ ZXing", scanDiag.zxErr);
+    if (scanDiag.detErr) add("خطأ BarcodeDetector", scanDiag.detErr);
+    add("BarcodeDetector", ("BarcodeDetector" in window) ? "موجود" : "مش موجود");
+    add("ZXing", window.ZXing ? ("محمل · " + (ZXing.VERSION || ZXing.version || "بدون رقم إصدار") + " · " + Object.keys(ZXing).length + " عنصر") : "مش محمل");
+    add("عدد الأصناف", state.items.length);
+    try {
+      var regs = ("serviceWorker" in navigator) ? await navigator.serviceWorker.getRegistrations() : [];
+      add("service worker", navigator.serviceWorker && navigator.serviceWorker.controller ? "بيتحكم في الصفحة" : (regs.length ? "مسجل بس مش متحكم" : "مش مسجل"));
+      add("ملف الـSW", regs.length && regs[0].active ? regs[0].active.scriptURL : "—");
+      if (regs.length && regs[0].active) add("حالة الـSW", regs[0].active.state);
+    } catch (e) { add("service worker", "خطأ: " + e.message); }
+    try {
+      var keys = await caches.keys();
+      add("كاشات", keys.join(", ") || "مفيش");
+    } catch (e) { add("كاشات", "خطأ: " + e.message); }
+    return L.join("\n");
+  }
+
+  async function openScanDiag() {
+    var txt = "بجمع البيانات…";
+    try { txt = await scanDiagText(); } catch (e) { txt = "خطأ في جمع البيانات: " + e.message; }
+    openModal("تشخيص الماسح",
+      '<p class="hint" style="margin:0 0 8px">انسخ النص ده وابعته للمبرمج. فيه كل حاجة محتاجها عشان يعرف المشكلة من غير تخمين.</p>' +
+      '<div class="field"><textarea id="diagText" rows="16" readonly style="font-size:11.5px;direction:rtl;text-align:right;line-height:1.7">' + esc(txt) + "</textarea></div>",
+      '<button class="btn primary" data-copy-diag="1">نسخ التشخيص</button><button class="btn ghost" data-close="1">إغلاق</button>');
+    var ta = document.getElementById("diagText");
+    if (ta) { ta.focus(); ta.select(); }
+  }
+  function copyDiag() {
+    var ta = document.getElementById("diagText");
+    if (!ta) return;
+    ta.select();
+    var done = function () { toast("اتنسخ — ابعته في رسالة", "ok"); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(ta.value).then(done, function () { try { document.execCommand("copy"); done(); } catch (e) { toast("اتعلم على النص وانسخه يدوي", "err"); } });
+    } else {
+      try { document.execCommand("copy"); done(); } catch (e) { toast("اتعلم على النص وانسخه يدوي", "err"); }
+    }
+  }
 
   function openLinkBarcode(code) {
     stopScanner();
@@ -1157,14 +1353,16 @@
   }
 
   /* ------------------------------ inventory ------------------------------ */
-  function viewInventory() {
+  function invFiltered() {
     var q = norm(invQuery);
-    var items = state.items.filter(function (it) {
+    return state.items.filter(function (it) {
       if (!q) return true;
       return norm(it.nameAr).indexOf(q) > -1 || norm(it.nameEn).indexOf(q) > -1 ||
         norm(it.ingredient).indexOf(q) > -1 || String(it.barcode).indexOf(q) > -1;
     });
-    var rows = items.slice(0, 80).map(function (it) {
+  }
+  function invRows(items) {
+    var rows = items.map(function (it) {
       var av = availableUnits(it.id), ex = expiredUnits(it.id);
       var ne = nearestExpiry(it.id);
       var val = 0;
@@ -1180,11 +1378,17 @@
         '<div style="margin-top:4px">' + stockBadge(it) + "</div></div></div>";
     }).join("");
     if (!items.length) rows = '<div class="empty">مفيش نتائج.</div>';
-    return '<div class="section-title"><h2>المخزون بالدفعات</h2><span class="sub">' + items.length + " صنف</span></div>" +
+    return rows;
+  }
+
+  function viewInventory() {
+    var items = invFiltered();
+    var rows = invRows(items.slice(0, 80));
+    return '<div class="section-title"><h2>المخزون بالدفعات</h2><span class="sub" id="invCount">' + items.length + " صنف</span></div>" +
       '<div class="searchbar" style="top:66px">' +
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>' +
       '<input id="invSearch" type="search" placeholder="ابحث عن صنف في المخزن" value="' + esc(invQuery) + '" /></div>' +
-      '<div class="list">' + rows + "</div>" +
+      '<div class="list" id="invList">' + rows + "</div>" +
       '<p class="tagline">اضغط على أي صنف تشوف دفعاته (رقم الدفعة، الصلاحية، الكمية، التكلفة) وتضيف دفعة جديدة.</p>';
   }
 
@@ -1247,13 +1451,15 @@
   }
 
   /* ------------------------------ catalogue ------------------------------ */
-  function viewCatalogue() {
+  function catFiltered() {
     var q = norm(catQuery);
-    var items = state.items.filter(function (it) {
+    return state.items.filter(function (it) {
       if (!q) return true;
-      return norm(it.nameAr).indexOf(q) > -1 || norm(it.nameEn).indexOf(q) > -1 || norm(it.ingredient).indexOf(q) > -1;
+      return norm(it.nameAr).indexOf(q) > -1 || norm(it.nameEn).indexOf(q) > -1 || norm(it.ingredient).indexOf(q) > -1 || norm(it.company).indexOf(q) > -1;
     });
-    var rows = items.slice(0, 100).map(function (it) {
+  }
+  function catRows(items) {
+    var rows = items.map(function (it) {
       return '<div class="item" data-edit-item="' + it.id + '">' +
         '<div class="item-main">' +
         '<div class="item-name">' + esc(it.nameAr) + (it.rx ? '<span class="badge rx">روشتة</span>' : "") + "</div>" +
@@ -1263,6 +1469,12 @@
         '<div class="item-sub mono ltr" style="margin-top:4px">' + it.barcode + "</div></div></div>";
     }).join("");
     if (!items.length) rows = '<div class="empty">مفيش نتائج.</div>';
+    return rows;
+  }
+
+  function viewCatalogue() {
+    var items = catFiltered();
+    var rows = catRows(items.slice(0, 100));
     return '<div class="section-title"><h2>الأصناف</h2><span class="sub">' + state.items.length + " صنف في القائمة</span></div>" +
       '<div class="btn-row" style="margin-bottom:10px">' +
       '<button class="btn primary" data-new-item="1">+ صنف جديد</button>' +
@@ -1271,7 +1483,7 @@
       '<div class="searchbar" style="position:static">' +
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>' +
       '<input id="catSearch" type="search" placeholder="ابحث في الأصناف" value="' + esc(catQuery) + '" /></div>' +
-      '<div class="list">' + rows + "</div>";
+      '<div class="list" id="catList">' + rows + "</div>";
   }
 
   function openItemForm(itemId) {
@@ -2371,6 +2583,12 @@
     }
     t = e.target.closest("[data-scan]");
     if (t) { openScanner(); return; }
+    t = e.target.closest("[data-scan-photo]");
+    if (t) { var sp = document.getElementById("scanPhoto"); if (sp) sp.click(); return; }
+    t = e.target.closest("[data-scan-diag]");
+    if (t) { openScanDiag(); return; }
+    t = e.target.closest("[data-copy-diag]");
+    if (t) { copyDiag(); return; }
     t = e.target.closest("[data-link-barcode]");
     if (t) { openLinkBarcode(t.getAttribute("data-link-barcode")); return; }
     t = e.target.closest("[data-link-pick]");
@@ -2528,20 +2746,10 @@
     var id = e.target.id;
     if (id === "ckRef") { ckPay.ref = e.target.value; }
     if (id === "linkSearch") { refreshLinkList(e.target.getAttribute("data-code"), e.target.value); }
-    if (id === "posSearch") {
-      posQuery = e.target.value;
-      var box = e.target.closest(".searchbar");
-      var keep = e.target.value;
-      render();
-      var el = document.getElementById("posSearch");
-      if (el) { el.focus(); el.value = keep; el.setSelectionRange(keep.length, keep.length); }
-    } else if (id === "invSearch") {
-      invQuery = e.target.value; var k2 = invQuery; render();
-      var el2 = document.getElementById("invSearch"); if (el2) { el2.focus(); el2.value = k2; }
-    } else if (id === "catSearch") {
-      catQuery = e.target.value; var k3 = catQuery; render();
-      var el3 = document.getElementById("catSearch"); if (el3) { el3.focus(); el3.value = k3; }
-    }
+    // البحث بيعيد رسم القائمة بس، مش خانة الكتابة — عشان النص ميتلخبطش وهو بيتكتب
+    if (id === "posSearch") { posQuery = e.target.value; updateList("pos"); }
+    else if (id === "invSearch") { invQuery = e.target.value; updateList("inv"); }
+    else if (id === "catSearch") { catQuery = e.target.value; updateList("cat"); }
   });
 
   document.addEventListener("change", function (e) {
@@ -2550,6 +2758,7 @@
     if (e.target.id === "ckWallet") { ckPay.wallet = e.target.value; }
     if (e.target.id === "importFile" && e.target.files && e.target.files[0]) importBackup(e.target.files[0]);
     if (e.target.id === "csvFile" && e.target.files && e.target.files[0]) importCsv(e.target.files[0]);
+    if (e.target.id === "scanPhoto" && e.target.files && e.target.files[0]) { decodeStill(e.target.files[0]); e.target.value = ""; }
     if (e.target.id === "syncFile" && e.target.files && e.target.files[0]) { readSyncFile(e.target.files[0]); e.target.value = ""; }
   });
 
