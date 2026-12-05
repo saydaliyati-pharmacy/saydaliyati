@@ -1,5 +1,5 @@
 /* صيدليتي — service worker: تخزين كامل للملفات، يعمل بدون إنترنت */
-const CACHE = "saydaliyati-v0-7";
+const CACHE = "saydaliyati-v0-8";
 const ASSETS = [
   "./",
   "./index.html",

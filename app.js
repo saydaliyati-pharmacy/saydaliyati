@@ -356,7 +356,11 @@
     foot.innerHTML = footHtml || "";
     document.getElementById("modalWrap").hidden = false;
   }
-  function closeModal() { document.getElementById("modalWrap").hidden = true; try { stopScanner(); } catch (e) {} }
+  function closeModal() {
+    document.getElementById("modalWrap").hidden = true;
+    scanTarget = "cart"; itemFormDraft = null;
+    try { stopScanner(); } catch (e) {}
+  }
 
   /* ------------------------------ users, roles, audit ------------------------------ */
   var ROLES = {
@@ -681,6 +685,8 @@
 
   /* ------------------------------ barcode scanner ------------------------------ */
   var scanStream = null, scanToken = 0;
+  var scanTarget = "cart";     // cart | item (المسح جاي من فورم الصنف)
+  var itemFormDraft = null;
   var scanDiag = { startedAt: 0, gum: "لم يُحاول بعد", gumErr: "", track: null, frames: 0, attempts: 0, lastCode: "", lastAt: 0, note: "", zxErr: "", detErr: "", lastGrab: "", stalls: 0 };
 
   function scanButtonHtml() {
@@ -927,6 +933,12 @@
   function handleBarcode(code, fromScan) {
     var clean = String(code || "").replace(/[\s\u001d]+/g, "");
     if (!clean) return false;
+    if (scanTarget === "item") {
+      stopScanner();
+      document.getElementById("modalWrap").hidden = true;
+      returnToItemForm(clean);
+      return true;
+    }
     var it = findItemByBarcode(clean);
     if (!it) {
       var st = document.getElementById("scanStatus");
@@ -1486,9 +1498,10 @@
       '<div class="list" id="catList">' + rows + "</div>";
   }
 
-  function openItemForm(itemId) {
+  function openItemForm(itemId, prefill) {
     var it = itemId ? itemById(itemId) : null;
-    var d = it || { nameAr: "", nameEn: "", ingredient: "", company: "", form: "أقراص", unitsPerBox: 1, price: 0, rx: false, category: "مسكنات وخوافض حرارة", barcode: "", minStock: 5 };
+    var d = it ? JSON.parse(JSON.stringify(it)) : { nameAr: "", nameEn: "", ingredient: "", company: "", form: "أقراص", unitsPerBox: 1, price: 0, rx: false, category: "مسكنات وخوافض حرارة", barcode: "", minStock: 5 };
+    if (prefill) Object.keys(prefill).forEach(function (k) { d[k] = prefill[k]; });
     var cats = categories();
     var body =
       '<div class="field"><label>الاسم العربي *</label><input id="fAr" value="' + esc(d.nameAr) + '" placeholder="بنادول 500 مجم أقراص" /></div>' +
@@ -1502,10 +1515,71 @@
       cats.map(function (c) { return '<option' + (c === d.category ? " selected" : "") + ">" + esc(c) + "</option>"; }).join("") +
       "</select></div>" +
       '<div class="field"><label>حد إعادة الطلب (وحدات)</label><input id="fMin" type="number" min="0" value="' + (d.minStock || 0) + '" /></div></div>' +
-      '<div class="field"><label>الباركود</label><input id="fBar" value="' + esc(d.barcode) + '" placeholder="امسح أو اكتب الباركود" /></div>' +
+      '<div class="field"><label>الباركود</label>' +
+      '<div style="display:flex;gap:8px;align-items:stretch">' +
+      '<input id="fBar" value="' + esc(d.barcode) + '" placeholder="امسح أو اكتب الباركود" style="flex:1" />' +
+      '<button class="btn ghost" data-scan-item="1" style="white-space:nowrap;padding:0 12px" aria-label="امسح الباركود بالكاميرا">' +
+      '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" style="vertical-align:-3px"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M7 8v8M10 8v8M13 8v8M16 8v8"/></svg> امسح</button>' +
+      "</div>" +
+      '<div id="barDup"></div>' +
+      "</div>" +
       '<label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700"><input id="fRx" type="checkbox" ' + (d.rx ? "checked" : "") + ' style="width:18px;height:18px" /> يستلزم روشتة طبيب</label>';
     openModal(it ? "تعديل صنف" : "صنف جديد", body,
       '<button class="btn primary" data-save-item="' + (itemId || "") + '">حفظ</button><button class="btn ghost" data-close="1">إلغاء</button>');
+  }
+
+  function captureItemForm() {
+    function v(id) { var el = document.getElementById(id); return el ? el.value : ""; }
+    var rxEl = document.getElementById("fRx");
+    return {
+      nameAr: v("fAr"), nameEn: v("fEn"), ingredient: v("fIng"), company: v("fCo"), form: v("fForm"),
+      price: Number(v("fPrice")) || 0, unitsPerBox: Math.max(1, Number(v("fUpb")) || 1),
+      category: v("fCat"), minStock: Number(v("fMin")) || 0, barcode: v("fBar"), rx: !!(rxEl && rxEl.checked)
+    };
+  }
+
+  function scanFromItemForm() {
+    itemFormDraft = { itemId: (document.querySelector("[data-save-item]") || {}).getAttribute ? document.querySelector("[data-save-item]").getAttribute("data-save-item") : "", values: captureItemForm() };
+    if (itemFormDraft.itemId === "") itemFormDraft.itemId = null;
+    scanTarget = "item";
+    openScanner();
+    var st = document.getElementById("scanStatus");
+    if (st) st.setAttribute("data-from-item", "1");
+  }
+
+  // بيرجّع الصنف التاني اللي شايل نفس الباركود (لو موجود)
+  function otherItemWithBarcode(code, selfId) {
+    var found = findItemByBarcode(code);
+    if (found && found.id !== selfId) return found;
+    var cands = barcodeCandidates(code);
+    for (var i = 0; i < state.items.length; i++) {
+      var it = state.items[i];
+      if (!it.barcode || it.id === selfId) continue;
+      for (var j = 0; j < cands.length; j++) {
+        if (String(it.barcode).replace(/^0+/, "") === String(cands[j]).replace(/^0+/, "")) return it;
+      }
+    }
+    return null;
+  }
+
+  function returnToItemForm(code) {
+    var draft = itemFormDraft || { itemId: null, values: {} };
+    scanTarget = "cart";
+    itemFormDraft = null;
+    var vals = draft.values || {};
+    if (code) vals.barcode = code;
+    openItemForm(draft.itemId, vals);
+    if (!code) return;
+    var dup = otherItemWithBarcode(code, draft.itemId);
+    var box = document.getElementById("barDup");
+    if (dup && box) {
+      box.innerHTML = '<div class="notice" style="margin-top:8px;background:#fff3e0;border-color:#f0c48a">' +
+        "<b>الباركود ده مستخدم بالفعل في صنف تاني:</b> " + esc(dup.nameAr) +
+        ' <button class="mini" data-open-dup="' + dup.id + '">افتح الصنف ده</button>' +
+        '<div class="hint" style="margin-top:6px">لو كملت حفظ، الباركود هيتشال من الصنف القديم ويتحط هنا.</div></div>';
+    } else if (box) {
+      box.innerHTML = '<div class="hint" style="margin-top:6px;color:#0d6e63">اتقرا الباركود: <span class="ltr">' + esc(code) + "</span></div>";
+    }
   }
 
   function saveItem(itemId) {
@@ -1524,9 +1598,14 @@
       barcode: document.getElementById("fBar").value.trim(),
       rx: document.getElementById("fRx").checked
     };
+    if (data.barcode) {
+      var clash = otherItemWithBarcode(data.barcode, itemId || null);
+      if (clash) { clash.barcode = ""; touchRec(clash); audit("نقل باركود", data.barcode + " من " + clash.nameAr + " إلى " + nameAr); }
+    }
     if (itemId) {
       var it = itemById(itemId);
       Object.assign(it, data);
+      touchRec(it);
     } else {
       data.id = uid("itm");
       if (!data.barcode) data.barcode = "2" + String(Date.now()).slice(-12);
@@ -2495,7 +2574,10 @@
   /* ------------------------------ events ------------------------------ */
   document.addEventListener("click", function (e) {
     var t = e.target.closest("[data-close]");
-    if (t) { closeModal(); return; }
+    if (t) {
+      if (scanTarget === "item") { stopScanner(); document.getElementById("modalWrap").hidden = true; returnToItemForm(null); return; }
+      closeModal(); return;
+    }
     t = e.target.closest("[data-login]");
     if (t) { openPin(t.getAttribute("data-login")); return; }
     t = e.target.closest("[data-pin]");
@@ -2583,6 +2665,16 @@
     }
     t = e.target.closest("[data-scan]");
     if (t) { openScanner(); return; }
+    t = e.target.closest("[data-scan-item]");
+    if (t) { scanFromItemForm(); return; }
+    t = e.target.closest("[data-open-dup]");
+    if (t) {
+      var dupId = t.getAttribute("data-open-dup");
+      scanTarget = "cart"; itemFormDraft = null;
+      openItemForm(dupId);
+      toast("الصنف الموجود بالباركود ده", "ok");
+      return;
+    }
     t = e.target.closest("[data-scan-photo]");
     if (t) { var sp = document.getElementById("scanPhoto"); if (sp) sp.click(); return; }
     t = e.target.closest("[data-scan-diag]");
@@ -2746,6 +2838,16 @@
     var id = e.target.id;
     if (id === "ckRef") { ckPay.ref = e.target.value; }
     if (id === "linkSearch") { refreshLinkList(e.target.getAttribute("data-code"), e.target.value); }
+    if (id === "fBar") {
+      var bcode = e.target.value.trim(), bbox = document.getElementById("barDup");
+      if (!bbox) return;
+      var sbtn = document.querySelector("[data-save-item]");
+      var self = sbtn ? (sbtn.getAttribute("data-save-item") || null) : null;
+      var dup = bcode.length >= 6 ? otherItemWithBarcode(bcode, self) : null;
+      bbox.innerHTML = dup
+        ? '<div class="notice" style="margin-top:8px;background:#fff3e0;border-color:#f0c48a"><b>الباركود ده مستخدم بالفعل في صنف تاني:</b> ' + esc(dup.nameAr) + ' <button class="mini" data-open-dup="' + dup.id + '">افتح الصنف ده</button></div>'
+        : "";
+    }
     // البحث بيعيد رسم القائمة بس، مش خانة الكتابة — عشان النص ميتلخبطش وهو بيتكتب
     if (id === "posSearch") { posQuery = e.target.value; updateList("pos"); }
     else if (id === "invSearch") { invQuery = e.target.value; updateList("inv"); }
