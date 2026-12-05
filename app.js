@@ -160,6 +160,8 @@
       },
       branches: [{ id: "br-main", name: "الفرع الرئيسي", address: "شارع الجمهورية، بنها", phone: "0100 000 0000", active: true, updatedAt: Date.now() }],
       orders: [],
+      suppliers: [],
+      purchases: [],
       activeBranch: "br-main",
       items: [],
       batches: [],
@@ -269,6 +271,9 @@
     if (!s.activeBranch || !s.branches.some(function (b) { return b.id === s.activeBranch; })) s.activeBranch = s.branches[0].id;
     if (!s.tombstones) s.tombstones = [];
     if (!s.orders) s.orders = [];
+    if (!s.suppliers) s.suppliers = [];
+    if (!s.purchases) s.purchases = [];
+    s.suppliers.concat(s.purchases).forEach(function (o) { if (!o.updatedAt) o.updatedAt = o.ts || Date.now(); });
     s.orders.forEach(function (o) { if (!o.updatedAt) o.updatedAt = o.ts || Date.now(); });
     if (!s.deviceId) s.deviceId = uid("dev");
     if (s.deviceName == null) s.deviceName = "";
@@ -479,8 +484,10 @@
     if (currentView === "reports" && !pm.reports) currentView = "pos";
     if (currentView === "admin" && !pm.users) currentView = "pos";
     if (currentView === "accounts" && !pm.accounts) currentView = "pos";
+    if (currentView === "suppliers" && !pm.inventory) currentView = "pos";
     var v = document.getElementById("view");
-    if (currentView === "store") v.innerHTML = viewStore();
+    if (currentView === "suppliers") v.innerHTML = viewSuppliers();
+    else if (currentView === "store") v.innerHTML = viewStore();
     else if (currentView === "accounts") v.innerHTML = viewAccounts();
     else if (currentView === "admin") v.innerHTML = viewAdmin();
     else if (currentView === "pos") v.innerHTML = viewPOS();
@@ -499,7 +506,7 @@
     pill.setAttribute("data-online", on ? "true" : "false");
     document.getElementById("netText").textContent = on ? "متصل" : "بدون إنترنت";
     var pm = perm();
-    var tabPerm = { pos: true, inventory: pm.inventory, catalogue: pm.catalogue, reports: pm.reports, accounts: pm.accounts, store: true, admin: pm.users, backup: true };
+    var tabPerm = { pos: true, inventory: pm.inventory, catalogue: pm.catalogue, reports: pm.reports, accounts: pm.accounts, suppliers: pm.inventory, store: true, admin: pm.users, backup: true };
     var visible = 0;
     Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (t) {
       var vw = t.getAttribute("data-view");
@@ -687,10 +694,17 @@
     }
     try {
       scanStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false
+        video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false
       });
       video.srcObject = scanStream;
       await video.play();
+      try {
+        var trk = scanStream.getVideoTracks()[0];
+        var caps = trk.getCapabilities ? trk.getCapabilities() : {};
+        var adv = {};
+        if (caps.focusMode && caps.focusMode.indexOf("continuous") > -1) adv.focusMode = "continuous";
+        if (Object.keys(adv).length) await trk.applyConstraints({ advanced: [adv] });
+      } catch (fe) { /* التركيز التلقائي مش مدعوم على الجهاز ده */ }
     } catch (e) {
       var nm = (e && e.name) || "خطأ";
       hideVideo();
@@ -705,60 +719,125 @@
     }
     st.textContent = "وجّه الكاميرا ناحية الباركود…";
     var token = ++scanToken;
+    var startedAt = Date.now(), lastCode = "", lastCodeAt = 0, warned = false;
     var canvas = document.createElement("canvas");
-    var reader = null, hints = null;
+    var work = document.createElement("canvas");
+    var reader = null, hints = null, nativeDet = null;
     if (window.ZXing) {
       try {
+        var BF = ZXing.BarcodeFormat;
         hints = new Map();
         hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
-          ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.UPC_A,
-          ZXing.BarcodeFormat.UPC_E, ZXing.BarcodeFormat.CODE_128, ZXing.BarcodeFormat.CODE_39,
-          ZXing.BarcodeFormat.ITF, ZXing.BarcodeFormat.QR_CODE
+          BF.EAN_13, BF.EAN_8, BF.UPC_A, BF.UPC_E, BF.CODE_128, BF.CODE_39, BF.CODE_93,
+          BF.ITF, BF.CODABAR, BF.RSS_14, BF.DATA_MATRIX, BF.QR_CODE, BF.PDF_417, BF.AZTEC
         ]);
         hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
         reader = new ZXing.MultiFormatReader();
+        reader.setHints(hints);
       } catch (e) { reader = null; }
     }
-    var detector = null;
-    if (!reader && "BarcodeDetector" in window) {
-      try { detector = new window.BarcodeDetector({ formats: ["ean_13", "ean_8", "upc_a", "code_128", "qr_code"] }); } catch (e) {}
+    if ("BarcodeDetector" in window) {
+      try {
+        nativeDet = new window.BarcodeDetector({ formats: ["ean_13", "ean_8", "upc_a", "upc_e", "code_128", "code_39", "code_93", "itf", "codabar", "data_matrix", "qr_code", "pdf417", "aztec"] });
+      } catch (e) { try { nativeDet = new window.BarcodeDetector(); } catch (e2) { nativeDet = null; } }
     }
-    if (!reader && !detector) {
+    if (!reader && !nativeDet) {
       st.textContent = "المتصفح ده مش بيدعم قراءة الباركود من الكاميرا. اكتب الرقم تحت أو استخدم قارئ USB.";
       return;
     }
+
+    // محاولات فك متعددة على نفس الفريم: كامل، قص المنتصف مكبّر بتباين أعلى، معكوس، ومُحَدَّد (للصور الضبابية)
+    function lumaOf(srcCanvas, w, h) {
+      var ctx = srcCanvas.getContext("2d", { willReadFrequently: true });
+      var d = ctx.getImageData(0, 0, w, h).data;
+      var lum = new Uint8ClampedArray(w * h);
+      for (var i = 0, j = 0; i < lum.length; i++, j += 4) lum[i] = (d[j] * 299 + d[j + 1] * 587 + d[j + 2] * 114) / 1000 | 0;
+      return lum;
+    }
+    function stretch(lum) {
+      var lo = 255, hi = 0, i;
+      for (i = 0; i < lum.length; i += 7) { if (lum[i] < lo) lo = lum[i]; if (lum[i] > hi) hi = lum[i]; }
+      if (hi - lo < 20) return lum;
+      var out = new Uint8ClampedArray(lum.length), k = 255 / (hi - lo);
+      for (i = 0; i < lum.length; i++) out[i] = (lum[i] - lo) * k;
+      return out;
+    }
+    function sharpen(lum, w, h) {
+      var out = new Uint8ClampedArray(lum.length), x, y, c;
+      for (y = 1; y < h - 1; y++) for (x = 1; x < w - 1; x++) {
+        c = y * w + x;
+        var v = 5 * lum[c] - lum[c - 1] - lum[c + 1] - lum[c - w] - lum[c + w];
+        out[c] = v < 0 ? 0 : v > 255 ? 255 : v;
+      }
+      return out;
+    }
+    function tryDecode(lum, w, h, binarizerCls, invert) {
+      try {
+        var src = new ZXing.RGBLuminanceSource(lum, w, h);
+        if (invert) src = new ZXing.InvertedLuminanceSource(src);
+        var bmp = new ZXing.BinaryBitmap(new binarizerCls(src));
+        var res = reader.decode(bmp, hints);
+        return res && res.getText ? res.getText() : null;
+      } catch (e) { return null; }
+    }
+    function zxingDecode(v) {
+      var w = v.videoWidth, h = v.videoHeight;
+      canvas.width = w; canvas.height = h;
+      canvas.getContext("2d", { willReadFrequently: true }).drawImage(v, 0, 0, w, h);
+      var lum = lumaOf(canvas, w, h);
+      var r = tryDecode(lum, w, h, ZXing.HybridBinarizer, false) || tryDecode(lum, w, h, ZXing.GlobalHistogramBinarizer, false);
+      if (r) return r;
+      // قص المنتصف (60%) وتكبيره 1.6x مع رفع التباين
+      var cw = Math.floor(w * 0.6), ch = Math.floor(h * 0.6), sc = 1.6;
+      work.width = Math.floor(cw * sc); work.height = Math.floor(ch * sc);
+      var wctx = work.getContext("2d", { willReadFrequently: true });
+      wctx.imageSmoothingEnabled = true;
+      wctx.drawImage(v, Math.floor((w - cw) / 2), Math.floor((h - ch) / 2), cw, ch, 0, 0, work.width, work.height);
+      var l2 = stretch(lumaOf(work, work.width, work.height));
+      r = tryDecode(l2, work.width, work.height, ZXing.HybridBinarizer, false) ||
+          tryDecode(l2, work.width, work.height, ZXing.GlobalHistogramBinarizer, false);
+      if (r) return r;
+      var l3 = sharpen(l2, work.width, work.height);
+      r = tryDecode(l3, work.width, work.height, ZXing.HybridBinarizer, false) ||
+          tryDecode(l3, work.width, work.height, ZXing.GlobalHistogramBinarizer, false);
+      if (r) return r;
+      // باركود أبيض على أسود
+      return tryDecode(lum, w, h, ZXing.HybridBinarizer, true);
+    }
+
+    var busy = false;
     var tick = function () {
       if (token !== scanToken) return;
       var v = document.getElementById("scanVideo");
       if (!v || !v.videoWidth) { setTimeout(tick, 250); return; }
-      var found = null;
-      try {
-        if (reader) {
-          canvas.width = v.videoWidth; canvas.height = v.videoHeight;
-          var ctx = canvas.getContext("2d", { willReadFrequently: true });
-          ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-          var img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          var lum = new Uint8ClampedArray(canvas.width * canvas.height);
-          var d = img.data;
-          for (var i = 0, j = 0; i < lum.length; i++, j += 4) {
-            lum[i] = (d[j] * 299 + d[j + 1] * 587 + d[j + 2] * 114) / 1000 | 0;
-          }
-          var src = new ZXing.RGBLuminanceSource(lum, canvas.width, canvas.height);
-          var bmp = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(src));
-          var res = reader.decode(bmp, hints);
-          if (res && res.getText()) found = res.getText();
+      if (busy) return;
+      busy = true;
+      var done = function (found) {
+        busy = false;
+        if (token !== scanToken) return;
+        if (found) {
+          var now = Date.now();
+          // نفس الكود في أقل من 3 ثواني = تجاهل (من غير ما نوقف المسح)
+          if (found === lastCode && now - lastCodeAt < 3000) { setTimeout(tick, 250); return; }
+          lastCode = found; lastCodeAt = now;
+          if (handleBarcode(found, true)) return;     // اتضاف للسلة وقفل
+          startedAt = Date.now(); warned = false;     // باركود مش مسجل: كمّل مسح
+          setTimeout(tick, 400); return;
         }
-      } catch (e) { /* مفيش باركود في الفريم ده */ }
-      if (found) { handleBarcode(found); return; }
-      if (detector) {
-        detector.detect(v).then(function (codes) {
-          if (token !== scanToken) return;
-          if (codes && codes.length) { handleBarcode(codes[0].rawValue); return; }
-          setTimeout(tick, 300);
-        }).catch(function () { setTimeout(tick, 300); });
-        return;
-      }
-      setTimeout(tick, 220);
+        if (!warned && Date.now() - startedAt > 6000) {
+          warned = true;
+          var s2 = document.getElementById("scanStatus");
+          if (s2) s2.innerHTML = "<b>مش قادر أقرا الباركود.</b><br>قرّب أو بعّد الموبايل شوية، ثبّته، وزوّد الإضاءة. الباركود لازم يبان كله في الكادر. أو اكتب الرقم تحت.";
+        }
+        setTimeout(tick, 200);
+      };
+      var viaZx = function () { var f = null; try { if (reader) f = zxingDecode(v); } catch (e) { f = null; } return f; };
+      if (nativeDet) {
+        // القارئ الأصلي للمتصفح (أسرع وأدق على أندرويد) الأول، وبعده ZXing كاحتياطي
+        nativeDet.detect(v).then(function (codes) {
+          done(codes && codes.length ? codes[0].rawValue : viaZx());
+        }, function () { done(viaZx()); });
+      } else done(viaZx());
     };
     tick();
   }
@@ -770,22 +849,48 @@
     if (v) { try { v.srcObject = null; } catch (e) {} }
   }
 
-  function handleBarcode(code) {
-    var clean = String(code || "").replace(/\s+/g, "");
-    if (!clean) return;
-    var it = null, i;
-    for (i = 0; i < state.items.length; i++) if (String(state.items[i].barcode) === clean) { it = state.items[i]; break; }
-    if (!it && clean.length >= 8) {
-      for (i = 0; i < state.items.length; i++) {
-        var b = String(state.items[i].barcode);
-        if (b.slice(-8) === clean.slice(-8)) { it = state.items[i]; break; }
-      }
+  // يطلّع أرقام صالحة للمقارنة من نص الباركود (EAN/UPC عادي أو GS1 DataMatrix اللي عليه (01) GTIN)
+  function barcodeCandidates(raw) {
+    var t = String(raw || "").replace(/[\s\u001d]+/g, "");
+    var out = [];
+    function add(x) { if (x && out.indexOf(x) < 0) out.push(x); }
+    add(t);
+    var m = t.match(/^\]?[A-Za-z0-9]{0,2}?\(?01\)?(\d{14})/);
+    if (m) { add(m[1]); add(m[1].replace(/^0+/, "")); }
+    if (/^\d{8,14}$/.test(t)) { add(t.replace(/^0+/, "")); }
+    return out;
+  }
+  function findItemByBarcode(raw) {
+    var cands = barcodeCandidates(raw), i, j;
+    var stripped = cands.map(function (c) { return String(c).replace(/^0+/, ""); });
+    for (i = 0; i < state.items.length; i++) {
+      var b = String(state.items[i].barcode || "");
+      if (!b) continue;
+      var bs = b.replace(/^0+/, "");
+      for (j = 0; j < cands.length; j++) if (b === cands[j] || bs === stripped[j]) return state.items[i];
     }
+    return null;
+  }
+
+  // يرجّع true لو الصنف اتضاف للسلة (والماسح اتقفل)
+  function handleBarcode(code, fromScan) {
+    var clean = String(code || "").replace(/[\s\u001d]+/g, "");
+    if (!clean) return false;
+    var it = findItemByBarcode(clean);
     if (!it) {
       var st = document.getElementById("scanStatus");
-      if (st) st.textContent = "مفيش صنف بالباركود " + clean + " — ضيفه من شاشة الأصناف.";
-      toast("باركود مش موجود: " + clean, "err");
-      return;
+      if (st) {
+        st.innerHTML = "<b>قرأت الباركود <span class=\"ltr\">" + esc(clean) + "</span> بس مش مسجل عندك.</b><br>اربطه بصنف موجود أو ضيفه كصنف جديد، والمسح مكمّل.";
+        var row = document.getElementById("scanUnknown");
+        if (!row) {
+          row = document.createElement("div"); row.id = "scanUnknown"; row.className = "btn-row"; row.style.marginTop = "8px";
+          st.parentNode.insertBefore(row, st.nextSibling);
+        }
+        row.innerHTML = '<button class="btn primary" data-link-barcode="' + esc(clean) + '">ربطه بصنف موجود</button>' +
+          '<button class="btn" data-new-item-barcode="' + esc(clean) + '">صنف جديد</button>';
+      }
+      toast("باركود مش مسجل: " + clean, "err");
+      return false;
     }
     var nm = it.nameAr, id = it.id;
     stopScanner();
@@ -793,6 +898,7 @@
     currentView = "pos"; render();
     addToCart(id);
     toast("تمت إضافة " + nm, "ok");
+    return true;
   }
 
   var wedgeBuf = "", wedgeTs = 0;
@@ -813,6 +919,38 @@
 
   /* ------------------------------ checkout ------------------------------ */
   var ckPay = { method: "cash", customerId: "", insurerId: "", wallet: "فودافون كاش", ref: "" };
+
+  function openLinkBarcode(code) {
+    stopScanner();
+    var list = state.items.slice(0, 60).map(function (it) {
+      return '<div class="row" data-link-pick="' + it.id + '" data-code="' + esc(code) + '" style="cursor:pointer"><div class="grow"><b>' + esc(it.nameAr) + '</b><div class="muted">' + esc(it.nameEn || "") + " · " + esc(it.company || "") + "</div></div></div>";
+    }).join("");
+    openModal("ربط الباركود بصنف",
+      '<p class="hint" style="margin:0 0 8px">الباركود <span class="ltr"><b>' + esc(code) + '</b></span> هيتربط بالصنف اللي تختاره، وبعدها أي مسح ليه يضيفه للسلة.</p>' +
+      '<div class="field"><input id="linkSearch" placeholder="ابحث بالاسم أو المادة الفعالة" data-code="' + esc(code) + '" /></div>' +
+      '<div id="linkList">' + list + "</div>",
+      '<button class="btn ghost" data-close="1">إغلاق</button>');
+  }
+  function refreshLinkList(code, q) {
+    q = norm(q);
+    var items = state.items.filter(function (it) {
+      return !q || norm(it.nameAr).indexOf(q) > -1 || norm(it.nameEn).indexOf(q) > -1 || norm(it.ingredient).indexOf(q) > -1;
+    }).slice(0, 60);
+    document.getElementById("linkList").innerHTML = items.map(function (it) {
+      return '<div class="row" data-link-pick="' + it.id + '" data-code="' + esc(code) + '" style="cursor:pointer"><div class="grow"><b>' + esc(it.nameAr) + '</b><div class="muted">' + esc(it.nameEn || "") + " · " + esc(it.company || "") + "</div></div></div>";
+    }).join("") || '<div class="empty">مفيش نتيجة.</div>';
+  }
+  function linkBarcodeTo(itemId, code) {
+    var it = itemById(itemId); if (!it) return;
+    state.items.forEach(function (x) { if (x !== it && String(x.barcode) === code) { x.barcode = ""; touchRec(x); } });
+    it.barcode = code; touchRec(it);
+    audit("ربط باركود", it.nameAr + " ← " + code);
+    save(true);
+    document.getElementById("modalWrap").hidden = true;
+    currentView = "pos"; render();
+    addToCart(it.id);
+    toast("اتربط الباركود واتضاف " + it.nameAr, "ok");
+  }
 
   function ckCompute() {
     var sub = cartTotal();
@@ -1444,7 +1582,7 @@
   }
 
   /* ------------------------------ sync between devices ------------------------------ */
-  var SYNC_COLS = ["branches", "items", "batches", "sales", "customers", "insurers", "claims", "payments", "users", "orders"];
+  var SYNC_COLS = ["branches", "items", "batches", "sales", "customers", "insurers", "claims", "payments", "users", "orders", "suppliers", "purchases"];
 
   function syncPayload() {
     var p = {
@@ -1883,6 +2021,184 @@
       '<div class="notice"><strong>قانونياً:</strong> بيع الأدوية أونلاين في مصر محتاج ترخيص من هيئة الدواء. الصفحة دي بتعمل <b>طلب حجز</b> بس — العميل بيطلب، والصيدلي هو اللي بيصرف ويستلم الفلوس في الصيدلية. متحوّلهاش لدفع أونلاين قبل استشارة قانونية.</div>';
   }
 
+  /* ------------------------------ suppliers + rep portal ------------------------------ */
+  function supplierById(id) { for (var i = 0; i < state.suppliers.length; i++) if (state.suppliers[i].id === id) return state.suppliers[i]; return null; }
+  function poById(id) { for (var i = 0; i < state.purchases.length; i++) if (state.purchases[i].id === id) return state.purchases[i]; return null; }
+  var PO_LABEL = { draft: "مسودة", sent: "اتبعت للمندوب", quoted: "وصل عرض سعر", received: "اتستلم", canceled: "ملغي" };
+  var PO_CLS = { draft: "pending", sent: "pending", quoted: "submitted", received: "paid", canceled: "void" };
+
+  function branchUnits(itemId) {
+    var t = todayISO(), u = 0;
+    state.batches.forEach(function (b) { if (b.itemId === itemId && b.branchId === state.activeBranch && b.qty > 0 && b.expiry >= t) u += b.qty; });
+    return u;
+  }
+
+  function viewSuppliers() {
+    var sups = state.suppliers.map(function (sp) {
+      return '<div class="row"><div class="grow"><b>' + esc(sp.name) + '</b><div class="muted">المندوب: ' + esc(sp.rep || "—") + ' · <span class="ltr">' + esc(sp.phone || "—") + "</span></div></div>" +
+        '<button class="mini" data-po-new="' + sp.id + '">طلب شراء</button><button class="mini" data-sup-edit="' + sp.id + '">تعديل</button></div>';
+    }).join("") || '<div class="empty">مفيش موردين لسه. ضيف أول مورد.</div>';
+    var pos = state.purchases.slice().sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); }).slice(0, 30).map(function (po) {
+      var sp = supplierById(po.supplierId);
+      var acts = "";
+      if (po.status === "draft" || po.status === "sent" || po.status === "quoted") {
+        acts += '<button class="mini" data-po-portal="' + po.id + '">بوابة المندوب</button>';
+        acts += '<button class="mini" data-po-quote="' + po.id + '">لصق عرض</button>';
+        acts += '<button class="mini" data-po-receive="' + po.id + '">استلام</button>';
+        acts += '<button class="mini" data-po-cancel="' + po.id + '">إلغاء</button>';
+      }
+      var tot = poTotal(po);
+      return '<div class="row" style="flex-wrap:wrap"><div class="grow" style="min-width:130px"><b>' + esc(sp ? sp.name : "—") + "</b>" +
+        '<div class="muted">' + fmtDateTime(po.ts) + " · " + po.lines.length + " صنف</div></div>" +
+        '<div style="text-align:left">' + (tot ? '<div class="bal">' + money(tot) + " ج.م</div>" : "") +
+        '<span class="claim-chip ' + (PO_CLS[po.status] || "pending") + '">' + (PO_LABEL[po.status] || po.status) + "</span></div>" +
+        (acts ? '<div style="display:flex;gap:6px;width:100%;margin-top:8px;flex-wrap:wrap">' + acts + "</div>" : "") + "</div>";
+    }).join("") || '<div class="empty">مفيش طلبات شراء.</div>';
+    return '<div class="section-title"><h2>الموردين والمناديب</h2><span class="sub">' + state.suppliers.length + " مورد</span></div>" +
+      '<div class="btn-row" style="margin-bottom:10px"><button class="btn primary" data-sup-new="1">+ مورد</button></div>' +
+      '<div class="card"><div class="card-head"><strong>الموردين</strong></div><div class="card-body">' + sups + "</div></div>" +
+      '<div class="card"><div class="card-head"><strong>طلبات الشراء</strong><span class="sub" style="font-size:11px;color:#6b7d79">الفرع: ' + esc(branchLabel()) + "</span></div><div class=\"card-body\">" + pos + "</div></div>" +
+      '<div class="notice"><strong>إزاي بتشتغل:</strong> «طلب شراء» بيجمع الأصناف الناقصة في الفرع الحالي. «بوابة المندوب» بتطلّعلك صفحة تبعتها للمندوب، يكتب فيها الأسعار والكميات المتاحة ويرجّعلك كود. «لصق عرض» بيسجل أسعاره، و«استلام» بيدخّل البضاعة المخزن بدفعة وتاريخ صلاحية.</div>';
+  }
+  function poTotal(po) {
+    var t = 0;
+    po.lines.forEach(function (l) { var q = l.availQty != null ? l.availQty : l.qty; if (l.quotePrice != null) t += q * l.quotePrice; });
+    return Math.round(t * 100) / 100;
+  }
+
+  function openSupplierForm(id) {
+    var sp = id ? supplierById(id) : { name: "", rep: "", phone: "" };
+    if (!sp) return;
+    openModal(id ? "تعديل مورد" : "مورد جديد",
+      '<div class="field"><label>اسم الشركة / المورد *</label><input id="spName" value="' + esc(sp.name) + '" /></div>' +
+      '<div class="field-row"><div class="field"><label>اسم المندوب</label><input id="spRep" value="' + esc(sp.rep || "") + '" /></div>' +
+      '<div class="field"><label>تليفون المندوب</label><input id="spPhone" inputmode="tel" value="' + esc(sp.phone || "") + '" /></div></div>',
+      '<button class="btn primary" data-sup-save="' + (id || "") + '">حفظ</button><button class="btn ghost" data-close="1">إلغاء</button>');
+  }
+  function saveSupplier(id) {
+    var name = document.getElementById("spName").value.trim();
+    if (!name) { toast("اكتب اسم المورد", "err"); return; }
+    var rep = document.getElementById("spRep").value.trim(), ph = document.getElementById("spPhone").value.trim();
+    var sp = id ? supplierById(id) : null;
+    if (sp) { sp.name = name; sp.rep = rep; sp.phone = ph; touchRec(sp); audit("تعديل مورد", name); }
+    else { state.suppliers.push({ id: uid("sup"), name: name, rep: rep, phone: ph, updatedAt: Date.now() }); audit("إضافة مورد", name); }
+    save(true); closeModal(); render(); toast("تم الحفظ", "ok");
+  }
+
+  function newPO(supplierId) {
+    var lines = [];
+    state.items.forEach(function (it) {
+      var u = branchUnits(it.id), upb = Math.max(1, it.unitsPerBox);
+      if (u <= (it.minStock || 0)) {
+        var target = Math.max((it.minStock || 0) * 3, upb * 2);
+        lines.push({ itemId: it.id, nameAr: it.nameAr, qty: Math.max(1, Math.ceil((target - u) / upb)) });
+      }
+    });
+    if (!lines.length) { toast("مفيش أصناف ناقصة في الفرع ده", "err"); return; }
+    var po = { id: uid("po"), supplierId: supplierId, ts: Date.now(), status: "draft", lines: lines.slice(0, 60), note: "", branchId: state.activeBranch, updatedAt: Date.now() };
+    state.purchases.push(po);
+    audit("طلب شراء", "إنشاء طلب شراء من " + (supplierById(supplierId) || {}).name + " · " + po.lines.length + " صنف");
+    save(true); render(); toast("تم تجهيز طلب شراء بـ " + po.lines.length + " صنف", "ok");
+  }
+
+  function buildRepPortal(po) {
+    var sp = supplierById(po.supplierId) || {};
+    var br = branchById(po.branchId) || curBranch() || {};
+    var data = { app: "saydaliyati-rep", poId: po.id, pharmacy: state.settings.name || "", branch: br.name || "", supplier: sp.name || "", rep: sp.rep || "",
+      phone: (br.phone || state.settings.phone || "").replace(/[^\d+]/g, ""),
+      lines: po.lines.map(function (l) { return { id: l.itemId, n: l.nameAr, q: l.qty }; }) };
+    var json = JSON.stringify(data).replace(/</g, "\\u003c");
+    var tpl = "<!DOCTYPE html>\n<html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><title>طلب شراء</title><style>" +
+      "*{box-sizing:border-box}body{font-family:system-ui,'Segoe UI',Tahoma,sans-serif;background:#f3f7f6;color:#12302b;margin:0;padding-bottom:30px}" +
+      "header{background:#0d6e63;color:#fff;padding:16px}header h1{margin:0;font-size:18px}header p{margin:4px 0 0;font-size:12px;opacity:.9}" +
+      ".w{padding:12px;max-width:760px;margin:0 auto}.l{background:#fff;border:1px solid #e3eeeb;border-radius:14px;padding:12px;margin-top:10px}" +
+      ".l b{display:block;font-size:14px}.l small{color:#6b7d79}.r{display:flex;gap:8px;margin-top:8px}.r div{flex:1}.r label{display:block;font-size:11px;color:#6b7d79;margin-bottom:3px}" +
+      ".r input{width:100%;padding:10px;border:1px solid #cfe0dc;border-radius:10px;font-size:14px}" +
+      ".btn{background:#0d6e63;color:#fff;border:0;border-radius:12px;padding:13px;width:100%;font-size:15px;font-weight:600;margin-top:14px}" +
+      "textarea{width:100%;padding:10px;border:1px solid #cfe0dc;border-radius:10px;font-size:11px;direction:ltr;font-family:monospace;height:90px;margin-top:10px}" +
+      ".hint{font-size:11.5px;color:#6b7d79;line-height:1.6}</style></head><body>" +
+      "<header><h1 id=\"t\"></h1><p id=\"s\"></p></header><div class=\"w\"><p class=\"hint\">اكتب سعر العلبة والكمية اللي تقدر توفرها لكل صنف (سيب السعر فاضي لو مش متاح). بعدها اضغط «تجهيز العرض» وابعت الكود للصيدلية.</p><div id=\"ls\"></div>" +
+      "<div class=\"l\"><label class=\"hint\">ملاحظات (اختياري)</label><input id=\"nt\" style=\"width:100%;padding:10px;border:1px solid #cfe0dc;border-radius:10px\"/></div>" +
+      "<button class=\"btn\" id=\"mk\">تجهيز العرض</button><div id=\"out\"></div></div>" +
+      "<scr" + "ipt>var D=__DATA__;function esc(s){return String(s==null?'':s).replace(/[&<>\"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c];});}" +
+      "document.getElementById('t').textContent='طلب شراء من '+D.pharmacy;document.getElementById('s').textContent=[D.branch,D.supplier,D.rep?'المندوب: '+D.rep:''].filter(Boolean).join(' · ');" +
+      "document.getElementById('ls').innerHTML=D.lines.map(function(l,i){return '<div class=\"l\"><b>'+esc(l.n)+'</b><small>المطلوب: '+l.q+' علبة</small><div class=\"r\"><div><label>سعر العلبة (ج.م)</label><input type=\"number\" step=\"0.25\" min=\"0\" id=\"p'+i+'\"/></div><div><label>الكمية المتاحة</label><input type=\"number\" min=\"0\" id=\"a'+i+'\" value=\"'+l.q+'\"/></div></div></div>';}).join('');" +
+      "document.getElementById('mk').onclick=function(){var ls=D.lines.map(function(l,i){var pv=document.getElementById('p'+i).value;var av=Number(document.getElementById('a'+i).value||0);return {itemId:l.id,price:pv===''?null:Number(pv),avail:pv===''?0:av};});" +
+      "var q={app:'saydaliyati-quote',poId:D.poId,ts:Date.now(),rep:D.rep,supplier:D.supplier,note:document.getElementById('nt').value.trim(),lines:ls};" +
+      "var code='QUOTE1:'+btoa(unescape(encodeURIComponent(JSON.stringify(q))));var wa=D.phone?'https://wa.me/'+D.phone.replace(/[^0-9]/g,'')+'?text='+encodeURIComponent(code):'';" +
+      "document.getElementById('out').innerHTML='<p class=\"hint\">ابعت الكود ده للصيدلية:</p><textarea id=\"oc\" readonly>'+esc(code)+'</textarea>'+(wa?'<a class=\"btn\" style=\"display:block;text-align:center;text-decoration:none\" href=\"'+wa+'\" target=\"_blank\" rel=\"noopener\">إرسال على واتساب</a>':'');document.getElementById('oc').select();};" +
+      "<\/script></body></html>";
+    return tpl.replace("__DATA__", json);
+  }
+  function exportPortal(id) {
+    var po = poById(id); if (!po) return;
+    download("طلب-شراء-" + ((supplierById(po.supplierId) || {}).name || "مورد").replace(/\s+/g, "-") + ".html", buildRepPortal(po));
+    if (po.status === "draft") { po.status = "sent"; touchRec(po); }
+    audit("طلب شراء", "تحميل بوابة المندوب");
+    save(true); render(); toast("تم تحميل صفحة المندوب", "ok");
+  }
+  function openQuotePaste(id) {
+    openModal("لصق عرض المندوب", '<p class="hint" style="margin:0 0 8px">الصق الكود اللي المندوب بعته (بيبدأ بـ QUOTE1:).</p><div class="field"><textarea id="quoteCode" rows="6" placeholder="QUOTE1:..."></textarea></div>',
+      '<button class="btn primary" data-quote-apply="' + id + '">تسجيل العرض</button><button class="btn ghost" data-close="1">إغلاق</button>');
+  }
+  function applyQuote(id) {
+    var po = poById(id); if (!po) return;
+    var q;
+    try {
+      var t = String(document.getElementById("quoteCode").value || "").trim();
+      if (t.indexOf("QUOTE1:") !== 0) throw new Error("bad");
+      q = JSON.parse(decodeURIComponent(escape(atob(t.slice(7).replace(/\s+/g, "")))));
+    } catch (e) { toast("الكود مش عرض صحيح — اتأكد إنه اتنسخ كامل", "err"); return; }
+    if (!q || q.app !== "saydaliyati-quote" || q.poId !== po.id) { toast("العرض ده مش لطلب الشراء ده", "err"); return; }
+    var n = 0;
+    q.lines.forEach(function (ql) {
+      po.lines.forEach(function (l) {
+        if (l.itemId === ql.itemId) {
+          l.quotePrice = ql.price == null ? null : Number(ql.price);
+          l.availQty = Math.max(0, Number(ql.avail) || 0);
+          n++;
+        }
+      });
+    });
+    po.status = "quoted"; po.repNote = String(q.note || "").slice(0, 300); touchRec(po);
+    audit("عرض مورد", "عرض من " + (q.supplier || "مورد") + " لـ " + n + " صنف");
+    save(true); closeModal(); render(); toast("تم تسجيل عرض المندوب", "ok");
+  }
+
+  function openReceive(id) {
+    var po = poById(id); if (!po) return;
+    var rows = po.lines.map(function (l, i) {
+      var q = l.availQty != null ? l.availQty : l.qty;
+      return '<div class="row" style="flex-wrap:wrap"><div class="grow" style="min-width:150px"><b>' + esc(l.nameAr) + '</b><div class="muted">سعر العلبة ' + (l.quotePrice != null ? money(l.quotePrice) : "—") + "</div></div>" +
+        '<div style="display:flex;gap:6px;width:100%;margin-top:6px"><input id="rq' + i + '" type="number" min="0" value="' + q + '" style="flex:1;padding:8px;border:1px solid #cfe0dc;border-radius:10px" aria-label="علب" />' +
+        '<input id="rb' + i + '" placeholder="رقم الدفعة" style="flex:1;padding:8px;border:1px solid #cfe0dc;border-radius:10px" />' +
+        '<input id="re' + i + '" type="date" style="flex:1.2;padding:8px;border:1px solid #cfe0dc;border-radius:10px" /></div></div>';
+    }).join("");
+    openModal("استلام بضاعة", '<p class="hint" style="margin:0 0 8px">لكل صنف: عدد العلب المستلمة، رقم الدفعة، وتاريخ الصلاحية (إجباري). الصنف اللي كميته 0 بيتخطّى.</p>' + rows,
+      '<button class="btn primary" data-receive-confirm="' + id + '">تأكيد الاستلام</button><button class="btn ghost" data-close="1">إلغاء</button>');
+  }
+  function confirmReceive(id) {
+    var po = poById(id); if (!po) return;
+    var adds = [], t = todayISO();
+    for (var i = 0; i < po.lines.length; i++) {
+      var l = po.lines[i], it = itemById(l.itemId);
+      var boxes = Number(document.getElementById("rq" + i).value || 0);
+      if (!it || boxes <= 0) continue;
+      var exp = document.getElementById("re" + i).value;
+      if (!exp) { toast("حدد تاريخ الصلاحية لـ " + l.nameAr, "err"); return; }
+      if (exp < t) { toast("تاريخ الصلاحية قديم لـ " + l.nameAr, "err"); return; }
+      var upb = Math.max(1, it.unitsPerBox);
+      var boxCost = l.quotePrice != null ? l.quotePrice : it.price * 0.68;
+      adds.push({ id: uid("bat"), itemId: it.id, batchNo: document.getElementById("rb" + i).value.trim() || ("PO-" + String(po.id).slice(-5) + "-" + (i + 1)),
+        expiry: exp, qty: boxes * upb, cost: Math.round(boxCost / upb * 100) / 100, branchId: po.branchId || state.activeBranch, updatedAt: Date.now() });
+    }
+    if (!adds.length) { toast("مفيش كميات مستلمة", "err"); return; }
+    adds.forEach(function (b) { state.batches.push(b); });
+    po.status = "received"; po.receivedAt = Date.now(); touchRec(po);
+    audit("استلام بضاعة", adds.length + " صنف من " + (supplierById(po.supplierId) || {}).name);
+    save(true); closeModal(); render(); toast("تم استلام " + adds.length + " صنف في المخزن", "ok");
+  }
+
   /* ------------------------------ backup ------------------------------ */
   function viewBackup() {
     var jsonSize = 0;
@@ -2055,6 +2371,17 @@
     }
     t = e.target.closest("[data-scan]");
     if (t) { openScanner(); return; }
+    t = e.target.closest("[data-link-barcode]");
+    if (t) { openLinkBarcode(t.getAttribute("data-link-barcode")); return; }
+    t = e.target.closest("[data-link-pick]");
+    if (t) { linkBarcodeTo(t.getAttribute("data-link-pick"), t.getAttribute("data-code")); return; }
+    t = e.target.closest("[data-new-item-barcode]");
+    if (t) {
+      var nbc = t.getAttribute("data-new-item-barcode");
+      stopScanner(); openItemForm(null);
+      var fb = document.getElementById("fBar"); if (fb) fb.value = nbc;
+      return;
+    }
     t = e.target.closest("[data-scan-add]");
     if (t) { var sm = document.getElementById("scanManual"); handleBarcode(sm ? sm.value.trim() : ""); return; }
     t = e.target.closest("[data-reprint]");
@@ -2104,6 +2431,26 @@
     if (t) { openBranchEdit(t.getAttribute("data-edit-branch")); return; }
     t = e.target.closest("[data-save-branch]");
     if (t) { saveBranch(t.getAttribute("data-save-branch")); return; }
+    t = e.target.closest("[data-sup-new]");
+    if (t) { openSupplierForm(null); return; }
+    t = e.target.closest("[data-sup-edit]");
+    if (t) { openSupplierForm(t.getAttribute("data-sup-edit")); return; }
+    t = e.target.closest("[data-sup-save]");
+    if (t) { saveSupplier(t.getAttribute("data-sup-save") || null); return; }
+    t = e.target.closest("[data-po-new]");
+    if (t) { newPO(t.getAttribute("data-po-new")); return; }
+    t = e.target.closest("[data-po-portal]");
+    if (t) { exportPortal(t.getAttribute("data-po-portal")); return; }
+    t = e.target.closest("[data-po-quote]");
+    if (t) { openQuotePaste(t.getAttribute("data-po-quote")); return; }
+    t = e.target.closest("[data-quote-apply]");
+    if (t) { applyQuote(t.getAttribute("data-quote-apply")); return; }
+    t = e.target.closest("[data-po-receive]");
+    if (t) { openReceive(t.getAttribute("data-po-receive")); return; }
+    t = e.target.closest("[data-receive-confirm]");
+    if (t) { confirmReceive(t.getAttribute("data-receive-confirm")); return; }
+    t = e.target.closest("[data-po-cancel]");
+    if (t) { var pc = poById(t.getAttribute("data-po-cancel")); if (pc) { pc.status = "canceled"; touchRec(pc); audit("طلب شراء", "إلغاء"); save(true); render(); } return; }
     t = e.target.closest("[data-order-paste]");
     if (t) {
       openModal("لصق طلب عميل", '<p class="hint" style="margin:0 0 8px">الصق الكود اللي العميل بعته (بيبدأ بـ ORDER1:).</p>' +
@@ -2180,6 +2527,7 @@
   document.addEventListener("input", function (e) {
     var id = e.target.id;
     if (id === "ckRef") { ckPay.ref = e.target.value; }
+    if (id === "linkSearch") { refreshLinkList(e.target.getAttribute("data-code"), e.target.value); }
     if (id === "posSearch") {
       posQuery = e.target.value;
       var box = e.target.closest(".searchbar");
@@ -2246,5 +2594,5 @@
   })();
 
   // exposed for testing only
-  window.__app = { get state() { return state; }, set state(v) { state = v; }, render: render, seed: seedData, buildStorePage: buildStorePage, syncPayload: syncPayload, syncToCode: syncToCode, syncFromCode: syncFromCode, planMerge: planMerge, reviewMerge: reviewMerge, migrate: migrate };
+  window.__app = { get state() { return state; }, set state(v) { state = v; }, render: render, seed: seedData, buildStorePage: buildStorePage, buildRepPortal: buildRepPortal, syncPayload: syncPayload, syncToCode: syncToCode, syncFromCode: syncFromCode, planMerge: planMerge, reviewMerge: reviewMerge, migrate: migrate };
 })();
