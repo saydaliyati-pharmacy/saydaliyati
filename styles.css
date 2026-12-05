@@ -376,3 +376,14 @@ input,select,textarea{font-family:inherit}
 
 /* branch switcher chip */
 .branch-chip{max-width:132px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+
+/* الموبايل: منضيّقش الشريط العلوي — نخفي «متصل» وهو متصل، والنسخة تفضل باينة */
+@media (max-width: 430px){
+  .topbar{gap:6px;padding-inline:10px}
+  .topbar-right{gap:4px}
+  .pill{padding:5px 9px;font-size:11.5px}
+  #netPill[data-online="true"]{display:none}
+  #installBtn{display:none}
+  .brand-text strong{max-width:104px}
+  .brand-text small{max-width:104px}
+}

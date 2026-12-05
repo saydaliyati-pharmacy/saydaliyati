@@ -3,6 +3,7 @@
    Vanilla JS + IndexedDB (localStorage كبديل). بدون أي مكتبات خارجية.
    ========================================================= */
 (function () {
+  var APP_VERSION = "v0-9";
   "use strict";
 
   /* ------------------------------ utils ------------------------------ */
@@ -531,6 +532,8 @@
     }
     var bs = document.getElementById("brandSub");
     if (bs) bs.textContent = branchLabel() + " · " + (on ? "متصل" : "بدون إنترنت");
+    var vp = document.getElementById("verPill");
+    if (vp) vp.textContent = APP_VERSION;
     var u = currentUser();
     var chip = document.getElementById("userChip");
     if (chip) {
@@ -1066,6 +1069,7 @@
   async function scanDiagText() {
     var L = [];
     function add(k, v) { L.push(k + ": " + (v === undefined || v === null || v === "" ? "—" : v)); }
+    add("نسخة التطبيق", APP_VERSION);
     add("الوقت", fmtDateTime(Date.now()));
     add("الرابط", location.href);
     add("آمن (isSecureContext)", String(window.isSecureContext));
